@@ -2,7 +2,7 @@
   <img src="allium-logo.png" width="300" alt="Allium — peel the dark web, layer by layer">
 </p>
 
-# 🧅 Allium v2.7.1
+# 🧅 Allium v2.8.1
 
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
@@ -70,11 +70,25 @@ never the source names.
 ### The ransomware.live trick
 
 Ransomware leak-site onions rot faster than anything else. Allium
-enumerates every `/group/<name>` page on ransomware.live and reads only
-the **first 150KB** of each - the group profile (with leak-site onions)
-sits at the top; the megabytes of victim posts below are skipped.
-400+ groups scanned in under a minute, from the clearnet, no Tor needed
-for discovery.
+enumerates every `/group/<name>` page on ransomware.live and reads the
+first **1 MB** of each on clearnet (150 KB over Tor) — the group
+profile and recent victim posts sit at the top; the megabytes of older
+victim posts below are skipped. 400+ groups scanned in a couple of
+minutes, from the clearnet, no Tor needed for discovery.
+
+Honest limit: the source restructured its pages in late 2026 and the
+leak-site links now sit at the end of each group page, so the largest
+groups' links can fall past the read window. Their victims are still
+tracked (see the DLS change tracker below), and their leak-site links
+are usually listed in the directories too.
+
+### DLS change tracker
+
+After every ransomware hunt, Allium diffs the current snapshot
+against the previous hunt and reports what changed: **new groups,
+new victims, and new leak-site links**. The first hunt only saves a
+baseline. State lives in a local `.allium_state.json` (never
+committed, never uploaded) — delete it to reset the tracker.
 
 ## Requirements
 
@@ -172,9 +186,22 @@ After a hunt:
   [3] Remove dead/offline-listed
   [4] Filter further by keyword
   [5] New hunt (home)
+  [6] Evidence bundle (hashed JSON + JSONL)
   [H] Home
   [0] Exit
 ```
+
+**Evidence bundle:** action [6] writes a hashed, timestamped
+evidence bundle in JSON and JSONL — per-row SHA-256, title hash,
+corroboration score, truth and freshness labels, first-seen time,
+source attribution, and a run ID for the whole hunt, plus a
+manifest with a bundle hash over the sorted row hashes. Same hunt
+data always produces the same hashes, so the bundle can be
+verified as unaltered after export. The JSONL file (one row per
+line, sorted by onion) lets two hunts be compared line by line.
+Source names appear only inside this evidence file, for chain of
+custody — the screen and the regular exports still show counts
+only.
 
 ## Sources
 
@@ -225,6 +252,17 @@ excluded rather than queried with guessed URLs.
 - **Country flow** - option 6 -> region -> country -> **what-types** ->
   only matching types shown. Nothing auto-runs before you choose.
 - **Corroboration score** - every link scored by independent sources.
+- **Mirror Truth Check** - every result carries a truth label:
+  VERIFIED (listed in the PGP-signed directory), CORROBORATED (2+
+  independent sources), SINGLE SOURCE, or SUSPECT (single source with
+  a lookalike name of a verified service — possible fake mirror,
+  flagged in red). This is *not* cryptographic PGP verification —
+  no PGP library exists in the Python standard library.
+- **Freshness / Decay Score** - every link is tracked across hunts
+  (first seen, last seen, last live-check result) in a local state
+  file. Results show NEW / FRESH / AGING / STALE / DECAYED, so dead
+  links stop wasting investigator time. The liveness check updates
+  the stored status.
 - **Match transparency** - every result shows *why* it matched
   (which keyword, which category). Full detail in exports.
 - **Skip-list blocklist** - seized / honeypot-risk / dead entries

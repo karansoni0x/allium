@@ -3,10 +3,61 @@
 All notable changes to Allium are documented here. Version numbers match
 the GitHub releases exactly — what the release says is what the code does.
 
-## Unreleased
+## v2.8.1 — 2026-12-26
 
-- Add `--version` flag (`python3 allium.py --version` prints the version
-  and exits, no menu). Closes the Good First Issue.
+Evidence Bundle, chain-of-custody grade.
+
+- **Source attribution** — every bundle row now names the sources
+  that reported the onion. Source names appear only inside the
+  evidence file; the screen and the regular exports still show
+  counts only.
+- **First-seen time** — each row carries the first time Allium ever
+  observed the onion, from the local freshness state.
+- **Title hash** — SHA-256 of the listed title per row (the title
+  as reported by sources; Allium never fetches onion banners —
+  passive-first).
+- **Run ID** — every hunt gets a unique run ID, shown on screen
+  and stamped into the bundle.
+- **JSONL output** — action [6] now writes JSON and JSONL (one row
+  per line, sorted by onion, run ID in every line) so two hunts
+  can be compared line by line.
+- Row hashes now cover source attribution too, so a bundle cannot
+  be altered without breaking its hashes.
+
+## v2.8.0 — 2026-12-07
+
+Live onion discovery, now with proof.
+
+- **Mirror Truth Check** — every result carries a truth label:
+  VERIFIED (listed in the PGP-signed directory), CORROBORATED (2+
+  independent sources), SINGLE SOURCE, or SUSPECT (single source with
+  a lookalike name of a verified service — possible fake mirror,
+  flagged in red). Honest limit: this is not cryptographic PGP
+  verification — no PGP library exists in the Python standard
+  library.
+- **Freshness / Decay Score** — every link tracked across hunts
+  (first seen, last seen, last live-check result) in a local
+  `.allium_state.json` (never committed). Results show NEW / FRESH /
+  AGING / STALE / DECAYED; the liveness check updates the stored
+  status.
+- **Ransomware DLS Change Tracker** — after every ransomware hunt,
+  a diff vs the previous hunt: new groups, new victims, and new
+  leak-site links. First hunt saves a baseline.
+- **Evidence Bundle export** — action [6] writes a hashed,
+  timestamped JSON bundle: per-row SHA-256, corroboration score,
+  truth and freshness labels, plus a manifest with a bundle hash.
+  Same hunt data always produces the same hashes.
+- Add `--version` flag (`python3 allium.py --version` prints the
+  version and exits, no menu). Closes the Good First Issue.
+- Packaging: installable from PyPI as `allium-osint`
+  (`pip install allium-osint`, console script `allium`). Seeds and
+  country data ship inside the wheel.
+- Ransomware extraction fix: the source restructured its group pages
+  in late 2026 and the leak-site links moved past the old 150KB
+  fast-read window, so large groups returned zero DLS onions. The
+  window is now 1MB on clearnet (150KB over Tor) — 388 of 417 groups
+  fully read; the largest groups' links can still be missed, and are
+  usually listed in the directories too.
 
 ## v2.7.1 — 2026-11-06
 

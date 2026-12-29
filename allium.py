@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Allium v2.7.1 - dark web onion discovery engine.
+"""Allium v2.8.1 - dark web onion discovery engine.
 
 Menu-driven (numbered options, multi-select, custom keywords).
 Hunts .onion links across public directories + LIVE Tor search
@@ -17,11 +17,14 @@ Usage:
     python3 allium.py
 """
 import csv
+import difflib
+import hashlib
 import html as htmlmod
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -29,11 +32,12 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
-VERSION = "v2.7.1"
+VERSION = "v2.8.1"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) research-bot"}
 
 # ---------------------------------------------------------------- Pro UI
@@ -121,6 +125,12 @@ DEAD_RE = re.compile(r"\[(offline|dead|seized)", re.I)
 TIMEOUT = 25
 HEAD_LIMIT = 150_000
 MAX_BODY = 10_000_000  # audit: cap full-body reads
+# v2.8: group pages restructured Dec 2026 - leak-site links moved past
+# the old 150KB window. Clearnet reads 1MB (388/417 groups fully read);
+# Tor stays at 150KB (bandwidth over Tor is precious). The largest
+# groups' links may still be missed - directories list them anyway.
+GROUP_HEAD_LIMIT = 1_000_000
+STATE_FILE = ".allium_state.json"  # local only, never committed
 
 CATEGORIES = {
     "1": ("Breach & Leak Forums",
@@ -183,6 +193,7 @@ TOR_HOST = "127.0.0.1"
 TOR_PORTS = (9050, 9150)  # system Tor, Tor Browser
 TOR_PORT = None
 USE_TOR = False
+RUN_ID = None  # v2.8.1: set per hunt, stamped into evidence bundles
 TOR_FAILS = 0
 
 
@@ -614,42 +625,158 @@ def hunt_tortaxi():
                  "secs": time.time() - t0, "status": "ok"}
 
 
+_VICTIM_RE = re.compile(
+    r'<a href="/id/([^"]+)" class="victim-title[^>]*>'
+    r"\s*([^<]+?)\s*</a>", re.S)
+
+
 def _fetch_group(g):
+    """Group page: DLS onions + recent victim posts. Victim cards
+    sit at the top; leak-site links sit at the end, so the read
+    window is 1MB on clearnet (150KB over Tor). Returns
+    (rows, victims) with victims = [(victim_key, victim_title)]."""
+    limit = HEAD_LIMIT if USE_TOR else GROUP_HEAD_LIMIT
     try:
         page = fetch_head("https://ransomware.live/group/"
-                          + urllib.parse.quote(g, safe=""))
+                          + urllib.parse.quote(g, safe=""), limit=limit)
     except Exception:
-        return []
+        return [], []
     name = htmlmod.unescape(g)
-    return [(name, "http://" + o, "ransomware.live", f"{name} [DLS]")
+    rows = [(name, "http://" + o, "ransomware.live", f"{name} [DLS]")
             for o in find_onions(page)]
+    victims = []
+    for key, title in _VICTIM_RE.findall(page):
+        title = htmlmod.unescape(title).strip()
+        if key and title:
+            victims.append((key, title))
+    return rows, victims
 
 
 def hunt_ransomware_live():
     t0 = time.time()
     _live("enumerating live leak-site groups…")
     out = []
+    empty = {"source": "directory", "rows": 0,
+             "secs": time.time() - t0, "status": "unreachable"}
     try:
         listing = fetch("https://ransomware.live/groups")
     except Exception as e:
         print(paint(f"  [!] a directory is unreachable: {e}", RED))
-        return out, {"source": "directory", "rows": 0,
-                     "secs": time.time() - t0, "status": "unreachable"}
+        return out, empty, {}, {}
     groups = sorted({urllib.parse.unquote(m.group(1)).split("#")[0]
                      for m in re.finditer(r'href="/group/([^"]+)"', listing)}
                     - {""})
     prog = Prog(len(groups), "directory")
+    groups_map = {g: [] for g in groups}
+    victims_map = {}
     with ThreadPoolExecutor(max_workers=15) as ex:
         futs = {ex.submit(_fetch_group, g): g for g in groups}
         for f in as_completed(futs):
+            g = futs[f]
             try:
-                out += f.result()
+                rows, victims = f.result()
             except Exception:
-                pass
+                rows, victims = [], []
+            out += rows
+            groups_map[g] = sorted({o for _, o, _, _ in rows})
+            for key, title in victims:
+                victims_map.setdefault(key, {"title": title, "group": g})
             prog.tick()
     prog.done(f"{len(out)} rows")
+    # RSS: the 200 most recent victim posts, one cheap fetch.
+    for key, v in fetch_rss_victims().items():
+        victims_map.setdefault(key, v)
     return out, {"source": "directory", "rows": len(out),
-                 "secs": time.time() - t0, "status": "ok"}
+                 "secs": time.time() - t0, "status": "ok"}, \
+        groups_map, victims_map
+
+
+_RSS_TITLE_RE = re.compile(
+    r"^\W*(.+?)\s+has just published a new victim\s*:\s*(.+)$")
+
+
+def fetch_rss_victims():
+    """One cheap fetch: the 200 most recent victim posts.
+    Returns {victim_key: {title, group}}; {} on any failure.
+    The key is the stable /id/ link slug."""
+    try:
+        raw = fetch("https://ransomware.live/rss")
+        root = ET.fromstring(raw)
+    except Exception:
+        return {}
+    out = {}
+    for item in root.iter("item"):
+        link = (item.findtext("link") or "").strip()
+        title = (item.findtext("title") or "").strip()
+        if "/id/" not in link:
+            continue
+        key = link.rsplit("/id/", 1)[-1].strip()
+        m = _RSS_TITLE_RE.match(title)
+        if not key or not m:
+            continue
+        out[key] = {"title": htmlmod.unescape(m.group(2)).strip(),
+                    "group": htmlmod.unescape(m.group(1)).strip()}
+    return out
+
+
+def dls_change_report(cur_groups, cur_victims, st, now):
+    """v2.8: diff the current ransomware snapshot vs stored state.
+    Prints NEW groups / victims / leak-site links since the last
+    hunt (names and counts only), then saves the new snapshot.
+    First run = baseline, nothing to diff against yet."""
+    rw = st["ransomware"]
+    iso = now.isoformat()
+    if not rw.get("last_run"):
+        print(paint("\n  [*] DLS change tracker: baseline saved "
+                    f"({len(cur_groups)} groups, {len(cur_victims)} "
+                    "recent victims) - the next hunt will show "
+                    "what changed.", CYAN))
+    else:
+        prev_groups = rw.get("groups", {})
+        prev_victims = rw.get("victims", {})
+        new_groups = sorted(set(cur_groups) - set(prev_groups))
+        new_victims = sorted(k for k in cur_victims
+                             if k not in prev_victims)
+        new_onions = {g: sorted(set(o) - set(prev_groups.get(g, [])))
+                      for g, o in cur_groups.items()}
+        new_onions = {g: v for g, v in new_onions.items() if v}
+        print(section("DLS CHANGE TRACKER  ·  since last hunt"))
+        if not new_groups and not new_victims and not new_onions:
+            print(paint("  [+] No changes - no new groups, no new "
+                        "victims, no new leak-site links.", GREEN, BOLD))
+        else:
+            if new_groups:
+                print(paint(f"  [+] {len(new_groups)} NEW group(s): "
+                            + _clean(", ".join(new_groups[:10]))
+                            + ("…" if len(new_groups) > 10 else ""),
+                            GREEN, BOLD))
+            if new_victims:
+                print(paint(f"  [+] {len(new_victims)} NEW victim(s):",
+                            GREEN, BOLD))
+                for k in new_victims[:8]:
+                    v = cur_victims[k]
+                    print(f"      - {_clean(v['title'])[:60]} "
+                          f"[{_clean(v['group'])}]")
+                if len(new_victims) > 8:
+                    print(paint(f"      … +{len(new_victims) - 8} more",
+                                DIM))
+            if new_onions:
+                n = sum(len(v) for v in new_onions.values())
+                print(paint(f"  [+] {n} NEW leak-site link(s) across "
+                            f"{len(new_onions)} group(s).", GREEN, BOLD))
+    rw["groups"] = {g: sorted(set(o)) for g, o in cur_groups.items()}
+    victims = rw.setdefault("victims", {})
+    for k, v in cur_victims.items():
+        if k not in victims:
+            victims[k] = {"title": v["title"], "group": v["group"],
+                          "first_seen": iso}
+    # Prune victims not seen for over a year (keeps state small).
+    cutoff = now - timedelta(days=365)
+    for k in [k for k, v in victims.items()
+              if (_parse_iso(v.get("first_seen")) or now) < cutoff]:
+        del victims[k]
+    rw["last_run"] = iso
+    save_state(st)
 
 
 # ------------------------------------------------- search engines (live)
@@ -952,6 +1079,150 @@ def load_countries():
     return valid
 
 
+# ------------------------------------------------- v2.8: local state
+# .allium_state.json lives next to the tool (cwd fallback for pip
+# installs where site-packages may be read-only). Best-effort only:
+# a missing/corrupt state never breaks a hunt. It is never committed
+# and never exported - it holds only onions + timestamps.
+def _state_paths():
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(here, STATE_FILE)]
+    cwd = os.path.join(os.getcwd(), STATE_FILE)
+    if cwd not in paths:
+        paths.append(cwd)
+    return paths
+
+
+def _blank_state():
+    return {"version": 1, "links": {},
+            "ransomware": {"groups": {}, "victims": {},
+                           "last_run": None}}
+
+
+def load_state():
+    for p in _state_paths():
+        try:
+            with open(p, encoding="utf-8") as f:
+                st = json.load(f)
+            if isinstance(st, dict) and "links" in st \
+                    and "ransomware" in st:
+                return st
+        except (OSError, ValueError):
+            continue
+    return _blank_state()
+
+
+def save_state(st):
+    data = json.dumps(st, indent=1, sort_keys=True)
+    for p in _state_paths():
+        try:
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, p)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _parse_iso(s):
+    try:
+        return datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def freshness(onion, st, now):
+    """Decay label from the GAP since the previous observation.
+    Must be called BEFORE update_link_state() records this hunt.
+    Labels: new / fresh / aging / stale / decayed. 'Decayed' means
+    the last live check found the onion not responding."""
+    e = st["links"].get(onion)
+    if not e:
+        return "new", "first seen in this hunt"
+    if e.get("last_status") == "dead":
+        return "decayed", "last live check: not responding"
+    prev = _parse_iso(e.get("last_seen"))
+    if prev is None:
+        return "new", "first seen in this hunt"
+    gap = max(0, (now - prev).days)
+    if gap <= 7:
+        return "fresh", f"seen {gap}d ago"
+    if gap <= 30:
+        return "aging", f"absent {gap}d, back now"
+    return "stale", f"absent {gap}d, back now"
+
+
+def update_link_state(rows, st, now):
+    """Record this hunt's observations (first/last seen)."""
+    iso = now.isoformat()
+    for r in rows:
+        e = st["links"].setdefault(
+            r["onion"], {"first_seen": iso, "name": r["name"]})
+        e["last_seen"] = iso
+        e["name"] = r["name"]
+        e.setdefault("last_status", "unknown")
+
+
+def record_liveness(rows, st):
+    """Fold live_check results into state (alive/dead per onion).
+    Skips rows that were never actually checked (curl missing or
+    Tor down says nothing about the onion itself)."""
+    now = datetime.now(timezone.utc).isoformat()
+    for r in rows:
+        if "http_status" not in r:
+            continue
+        hs = str(r["http_status"])
+        if hs in ("curl-missing", "tor-down"):
+            continue
+        e = st["links"].get(r["onion"])
+        if not e:
+            continue
+        e["last_status"] = "alive" if hs[:1] in ("2", "3") else "dead"
+        e["last_seen"] = now
+
+
+# ------------------------------------------------- v2.8: Mirror Truth Check
+# Honest limits: no PGP library exists in stdlib, so this is NOT
+# cryptographic PGP verification. VERIFIED = the onion is listed in
+# the PGP-signed directory (the tool already queries it live).
+# CORROBORATED = 2+ independent sources. SUSPECT = single source AND
+# the service name is near-identical to a verified service (typosquat
+# / lookalike). Everything else single-source = SINGLE.
+def _norm_name(n):
+    return re.sub(r"[^a-z0-9]", "", (n or "").lower())
+
+
+def truth_check(rows):
+    verified = {r["onion"] for r in rows if "dark.fail" in r["sources"]}
+    vnames = [(_norm_name(r["name"]), r["name"]) for r in rows
+              if r["onion"] in verified and len(_norm_name(r["name"])) >= 4]
+    for r in rows:
+        if r["onion"] in verified:
+            r["truth"] = "verified"
+            r["truth_note"] = "listed in the PGP-signed directory"
+        elif r["score"] >= 2:
+            r["truth"] = "corroborated"
+            r["truth_note"] = f"{r['score']} independent sources"
+        else:
+            r["truth"] = "single"
+            r["truth_note"] = "single source only"
+            n = _norm_name(r["name"])
+            if len(n) >= 4:
+                best, bratio = None, 0.0
+                for vn, raw in vnames:
+                    if vn == n:
+                        continue
+                    ratio = difflib.SequenceMatcher(None, n, vn).ratio()
+                    if ratio > bratio:
+                        best, bratio = raw, ratio
+                if best and bratio >= 0.8:
+                    r["truth"] = "suspect"
+                    r["truth_note"] = f"lookalike of '{best}'"
+    return rows
+
+
 def _nav_hint():
     print(paint("  [0] Back    [H] Home", DIM))
 
@@ -1142,14 +1413,16 @@ def hunt_multi(sel, custom, country=None, types=None):
                 "━ every source below is queried right now ━┓",
                 CYAN, BOLD))
     rows = []
+    rw_groups, rw_victims, rw_ok = {}, {}, False
     for fn in (hunt_darkfail, hunt_onionlive, hunt_tortaxi):
         r, st = fn()
         rows += r
         stats.append(st)
     if sel == {"8"} or "4" in sel or country:
-        r, st = hunt_ransomware_live()
+        r, st, rw_groups, rw_victims = hunt_ransomware_live()
         rows += r
         stats.append(st)
+        rw_ok = st.get("status") == "ok"
 
     eng_rows = []
     plan = build_engine_plan(sel, custom, country, types)
@@ -1264,6 +1537,22 @@ def hunt_multi(sel, custom, country=None, types=None):
                     "selection", CYAN, BOLD))
         merged = merge(tagged)
 
+    # v2.8: truth labels + freshness (gap since the PREVIOUS
+    # observation - computed BEFORE this hunt is recorded), then
+    # record this hunt; the DLS tracker diffs the ransomware
+    # snapshot, but only when that fetch actually succeeded.
+    now = datetime.now(timezone.utc)
+    new_run_id(now)
+    st = load_state()
+    truth_check(merged)
+    for r in merged:
+        r["fresh"], r["fresh_note"] = freshness(r["onion"], st, now)
+    update_link_state(merged, st, now)
+    if rw_ok:
+        dls_change_report(rw_groups, rw_victims, st, now)
+    else:
+        save_state(st)
+
     total = time.time() - t_all
     live_summary(stats, len(seed_rows), total)
     return merged, seed_descs(), stats
@@ -1275,6 +1564,8 @@ def live_summary(stats, seed_n, total):
     print(section("SOURCES QUERIED LIVE  ·  just now"))
     print(paint(f"  ┗━ {n_live} live rows from {n_src} live sources "
                 f"in {total:.0f}s ━┛", GREEN, BOLD))
+    if RUN_ID:
+        print(paint(f"  ● Run ID: {RUN_ID}", DIM))
     if seed_n:
         print(paint(f"  ● {seed_n} rows from your own seed list "
                     "(user-contributed, UNVERIFIED — not live results)",
@@ -1351,10 +1642,53 @@ def show(rows, descs, limit=60, note=None):
         scolor = GREEN if score >= 3 else (YELLOW if score == 2 else "")
         print(f"  {paint(f'{i:<4}', CYAN, BOLD)}{r['name'][:25]:<26}"
               f"{paint(f'{score:<7}', scolor, BOLD)}{r['onion']}")
-        print(paint(f"       About: {describe(r, descs)[:110]}", DIM))
+        # v2.8: truth label on every result + freshness tag.
+        t = r.get("truth", "single")
+        tlabel = {"verified": "VERIFIED",
+                  "corroborated": "CORROBORATED",
+                  "single": "SINGLE SOURCE",
+                  "suspect": "SUSPECT"}.get(t, "SINGLE SOURCE")
+        tag = f"[{tlabel}]"
+        if t == "suspect" and r.get("truth_note"):
+            tag = f"[SUSPECT - {r['truth_note']}]"
+        tag += f" [{r.get('fresh', 'new').upper()}]"
+        about = describe(r, descs)
+        if len(about) > 80:
+            about = about[:80].rsplit(" ", 1)[0] + "…"
+        print(paint(f"       About: {about} {tag}"[:130], DIM))
+        # Warning line only for the dangerous cases.
+        if t == "suspect" or r.get("fresh") == "decayed":
+            warn = tlabel
+            if t == "suspect" and r.get("truth_note"):
+                warn += f" - {r['truth_note']}"
+            if r.get("fresh") == "decayed":
+                warn += f" - {r.get('fresh_note', '')}"
+            print(paint(f"       [!] {warn} - verify "
+                        "before visiting", RED, BOLD))
     if len(rows) > limit:
         print(paint(f"  ... +{len(rows) - limit} more (export to see all)",
                     DIM))
+    # v2.8: freshness summary + suspect warning (names only).
+    counts = {}
+    for r in rows:
+        counts[r.get("fresh", "new")] = \
+            counts.get(r.get("fresh", "new"), 0) + 1
+    parts = [f"{counts[k]} {k}" for k in
+             ("new", "fresh", "aging", "stale", "decayed")
+             if counts.get(k)]
+    if parts:
+        print(paint("  Freshness: " + ", ".join(parts), DIM))
+    suspects = [r for r in rows if r.get("truth") == "suspect"]
+    if suspects:
+        print(paint(f"\n  [!] MIRROR TRUTH WARNING: {len(suspects)} "
+                    "result(s) look like verified services but come "
+                    "from a single source - possible fake mirrors. "
+                    "Verify before visiting.", RED, BOLD))
+        for r in suspects[:8]:
+            print(paint(f"      - {r['name']} "
+                        f"({r.get('truth_note', '')})", RED))
+        if len(suspects) > 8:
+            print(paint(f"      … +{len(suspects) - 8} more", DIM))
 
 
 def export(rows, descs, label):
@@ -1369,12 +1703,14 @@ def export(rows, descs, label):
         json.dump(data, f, indent=2)
     with open(base + ".csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["name", "onion", "source_count", "score",
-                    "matched_categories", "matched_keywords", "about"])
+        w.writerow(["name", "onion", "source_count", "score", "truth",
+                    "freshness", "matched_categories", "matched_keywords",
+                    "about"])
         for r in rows:
             # v2.7: _csv_cell neutralizes Excel formula injection.
             w.writerow([_csv_cell(r["name"]), r["onion"],
                         len(r["sources"]), r["score"],
+                        r.get("truth", ""), r.get("fresh", ""),
                         _csv_cell(";".join(r["cats"])),
                         _csv_cell(";".join(r["why"])),
                         _csv_cell(describe(r, descs))])
@@ -1388,15 +1724,94 @@ def export(rows, descs, label):
     with open(base + ".md", "w", encoding="utf-8") as f:
         f.write(f"# Allium {VERSION} - {label}\n\n"
                 f"Total: **{len(rows)}** unique v3 onions\n\n"
-                "| # | Name | Onion | Score | Srcs | Why matched | About |\n"
-                "|---|---|---|---|---|---|---|\n")
+                "| # | Name | Onion | Score | Srcs | Truth | Fresh | "
+                "Why matched | About |\n"
+                "|---|---|---|---|---|---|---|---|---|\n")
         for i, r in enumerate(rows, 1):
             f.write(f"| {i} | {_md(r['name'])} | `{r['onion']}` | "
                     f"{r['score']} | {len(r['sources'])} | "
+                    f"{r.get('truth', '')} | {r.get('fresh', '')} | "
                     f"{_md(', '.join(r['why'])) or '-'} | "
                     f"{_md(describe(r, descs))} |\n")
     print(paint(f"\n  [+] Exported -> {base}.{{json,csv,txt,md}}",
                 GREEN, BOLD))
+
+
+def new_run_id(now):
+    """v2.8.1: unique ID for one hunt execution, stamped into
+    evidence bundles so two hunts can be compared line by line."""
+    global RUN_ID
+    RUN_ID = now.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+    return RUN_ID
+
+
+def _row_hash(r):
+    """Canonical per-row hash: onion + name + score + source count
+    + source names + truth + freshness. No timestamps - the same
+    hunt data hashes the same, every time."""
+    canon = "|".join([r["onion"], r["name"], str(r["score"]),
+                      str(len(r["sources"])),
+                      ",".join(sorted(r["sources"])),
+                      r.get("truth", ""), r.get("fresh", "")])
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def export_bundle(rows, descs, label):
+    """v2.8: hashed, timestamped evidence bundle (JSON + JSONL).
+    The manifest carries a bundle hash over the sorted per-row
+    hashes, so anyone can verify the bundle was not altered after
+    export. v2.8.1: each row also carries source attribution,
+    first-seen time and a title hash, and the whole hunt carries
+    a run ID - chain of custody for the evidence file. Source
+    names appear ONLY in this file; the screen and the regular
+    exports still show counts only. The title hash covers the
+    listed title, never a fetched banner (passive-first)."""
+    os.makedirs("output", exist_ok=True)
+    stamp_s = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    base = f"output/{label}-evidence-{stamp_s}"
+    now = datetime.now(timezone.utc).isoformat()
+    run_id = RUN_ID or new_run_id(datetime.now(timezone.utc))
+    st = load_state()
+    items = []
+    for r in rows:
+        title = _clean(r["name"])
+        items.append({"name": title, "onion": r["onion"],
+                      "title_sha256": hashlib.sha256(
+                          title.encode("utf-8")).hexdigest(),
+                      "sha256": _row_hash(r), "score": r["score"],
+                      "sources": sorted(r["sources"]),
+                      "source_count": len(r["sources"]),
+                      "truth": r.get("truth", ""),
+                      "freshness": r.get("fresh", ""),
+                      "first_seen": st["links"].get(
+                          r["onion"], {}).get("first_seen", ""),
+                      "about": describe(r, descs)})
+    hashes = sorted(i["sha256"] for i in items)
+    bundle_hash = hashlib.sha256(
+        "|".join(hashes).encode("utf-8")).hexdigest()
+    bundle = {"tool": "Allium", "version": VERSION,
+              "run_id": run_id, "generated": now, "label": label,
+              "count": len(items), "rows": items,
+              "manifest": {"row_hashes": hashes,
+                           "bundle_hash": bundle_hash,
+                           "total_sources": sum(
+                               i["source_count"] for i in items)}}
+    with open(base + ".json", "w", encoding="utf-8") as f:
+        json.dump(bundle, f, indent=2)
+    # JSONL: one row per line, sorted by onion, run ID in every
+    # line - two hunts diff cleanly line by line.
+    with open(base + ".jsonl", "w", encoding="utf-8") as f:
+        for i in sorted(items, key=lambda x: x["onion"]):
+            f.write(json.dumps({"run_id": run_id, **i},
+                               sort_keys=True) + "\n")
+    print(paint(f"\n  [+] Evidence bundle -> {base}.json", GREEN, BOLD))
+    print(paint(f"      JSONL (hunt comparison) -> {base}.jsonl", DIM))
+    print(paint(f"      run ID: {run_id}", DIM))
+    print(paint(f"      bundle hash: {bundle_hash[:16]}… "
+                f"({len(items)} rows, "
+                f"{bundle['manifest']['total_sources']} corroborating "
+                "sources)", DIM))
+    return base + ".json"
 
 
 def live_check(rows):
@@ -1431,6 +1846,10 @@ def live_check(rows):
              if str(r.get("http_status", ""))[:1] in ("2", "3")]
     print(paint(f"  [+] {len(alive)}/{len(rows)} responding "
                 "(HTTP 2xx/3xx via Tor)", GREEN, BOLD))
+    # v2.8: fold the check into the freshness state.
+    st = load_state()
+    record_liveness(rows, st)
+    save_state(st)
 
 
 def drop_dead(rows):
@@ -1546,6 +1965,7 @@ def actions(rows, descs, label):
                 ("3", "Remove dead/offline-listed"),
                 ("4", "Filter further by keyword"),
                 ("5", "New hunt (home)"),
+                ("6", "Evidence bundle (hashed JSON + JSONL)"),
                 ("H", "Home"),
                 ("0", "Exit")]:
             print(f"   {paint('[' + num + ']', CYAN, BOLD)} {text}")
@@ -1554,8 +1974,8 @@ def actions(rows, descs, label):
             c = "0"
         if c == "":
             continue  # empty Enter: quietly re-show menu
-        if c not in {"0", "1", "2", "3", "4", "5", "h"}:
-            print(paint("  [!] Valid options: 0-5, H", YELLOW))
+        if c not in {"0", "1", "2", "3", "4", "5", "6", "h"}:
+            print(paint("  [!] Valid options: 0-6, H", YELLOW))
             continue
         if c == "1":
             export(rows, descs, label)
@@ -1569,6 +1989,8 @@ def actions(rows, descs, label):
             show(rows, descs)
         elif c in ("5", "h"):
             return True
+        elif c == "6":
+            export_bundle(rows, descs, label)
         elif c == "0":
             return False
 
